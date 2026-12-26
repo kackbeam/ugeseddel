@@ -1,6 +1,6 @@
 // Gør appen brugbar uden internet.
 // Egne filer: henter altid nyeste version når der er net. Firebase-biblioteket og billeder gemmes lokalt.
-const CACHE = 'opgaver-v1.2';
+const CACHE = 'opgaver-v1.3';
 const FILES_CACHE = 'opgaver-filer';
 const SDK = 'https://www.gstatic.com/firebasejs/10.14.1/';
 const FILES = ['./', 'index.html', 'app.js', 'style.css', 'firebase-config.js', 'manifest.webmanifest',
@@ -12,11 +12,14 @@ self.addEventListener('install', (e) => {
   self.skipWaiting();
 });
 
+// The cache storage is shared with Ugeseddel, which is on the same domain: only delete and read our own.
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys()
-    .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== FILES_CACHE).map((k) => caches.delete(k))))
+    .then((keys) => Promise.all(keys.filter((k) => k.startsWith('opgaver-') && k !== CACHE && k !== FILES_CACHE).map((k) => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
+
+const fromCache = (req, opts) => caches.open(CACHE).then((c) => c.match(req, opts));
 
 async function trimFiles() {
   const c = await caches.open(FILES_CACHE);
@@ -36,13 +39,13 @@ self.addEventListener('fetch', (e) => {
           if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)); }
           return res;
         })
-        .catch(() => caches.match(req, { ignoreSearch: true }).then((r) => r || caches.match('index.html'))),
+        .catch(() => fromCache(req, { ignoreSearch: true }).then((r) => r || fromCache('index.html'))),
     );
     return;
   }
 
   if (req.url.startsWith(SDK)) {
-    e.respondWith(caches.match(req).then((r) => r || fetch(req).then((res) => {
+    e.respondWith(fromCache(req).then((r) => r || fetch(req).then((res) => {
       const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)); return res;
     })));
     return;

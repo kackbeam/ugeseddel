@@ -1,6 +1,6 @@
 'use strict';
 
-const VERSION = '1.2';
+const VERSION = '1.3';
 const DAYS = ['Mandag', 'Tirsdag', 'Onsdag', 'Torsdag', 'Fredag', 'Lørdag', 'Søndag'];
 const SHORT = ['Man', 'Tir', 'Ons', 'Tor', 'Fre', 'Lør', 'Søn'];
 const N = 7;
