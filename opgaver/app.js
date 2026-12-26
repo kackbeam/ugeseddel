@@ -14,7 +14,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js';
 import { firebaseConfig } from './firebase-config.js';
 
-const VERSION = '1.3';
+const VERSION = '1.3.1';
 const STATUS = { ny: 'Ny', igang: 'I gang', tilgodkendelse: 'Til godkendelse', afsluttet: 'Afsluttet' };
 const SET_DEF = { timeTracking: true, mileage: false, signature: false, companyName: '' };
 const UNITS = ['stk', 'm', 'm²', 'm³', 'kg', 'l', 'sæk', 'rulle', 'pk', 'time'];
@@ -31,7 +31,7 @@ const rid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 const S = {
   user: null, profile: null, users: {}, tasks: [], tasksLoaded: false, started: false, unsubs: [],
   view: 'list', viewId: null, tab: null, search: '', log: [], detailUnsub: null, compose: [],
-  formReady: false, formFiles: [], removeFiles: [], queue: [], pendingName: '', settings: {}, mats: [], kunde: false,
+  formReady: false, formFiles: [], removeFiles: [], queue: [], pendingName: '', settings: {}, settingsLoaded: false, mats: [], kunde: false,
 };
 const cfg = () => ({ ...SET_DEF, ...S.settings });
 
@@ -156,7 +156,7 @@ updateNet();
 
 let profUnsub = null;
 function stopAll() {
-  S.unsubs.forEach((f) => f()); S.unsubs = []; stopDetail(); S.started = false; S.tasksLoaded = false;
+  S.unsubs.forEach((f) => f()); S.unsubs = []; stopDetail(); S.started = false; S.tasksLoaded = false; S.settingsLoaded = false;
 }
 function onAuth(u) {
   if (profUnsub) { profUnsub(); profUnsub = null; }
@@ -272,9 +272,9 @@ function startApp() {
     refresh();
   }, errLog));
   S.unsubs.push(onSnapshot(doc(db, 'settings', 'app'), (snap) => {
-    S.settings = snap.exists() ? snap.data() : {};
+    S.settings = snap.exists() ? snap.data() : {}; S.settingsLoaded = true;
     refresh();
-  }, errLog));
+  }, (e) => { errLog(e); S.settingsLoaded = true; refresh(); }));
   route();
   processQueue();
 }
@@ -751,6 +751,8 @@ function viewReportForm(id) {
   const t = curTask();
   setHeader('Meld færdig', `#/opgave/${id}`);
   if (!t) { $('view').innerHTML = `<div class="empty">${S.tasksLoaded ? 'Opgaven findes ikke.' : 'Henter…'}</div>`; return; }
+  // The settings decide which fields the form has. refresh() opens it when they are here.
+  if (!S.settingsLoaded) { $('view').innerHTML = '<div class="empty">Henter…</div>'; return; }
   S.formReady = true;
   if (t.status === 'tilgodkendelse' || t.status === 'afsluttet') {
     $('view').innerHTML = `<div class="empty">Opgaven er allerede meldt færdig.<br><br><a class="btn" href="#/opgave/${id}">Tilbage til opgaven</a></div>`;
