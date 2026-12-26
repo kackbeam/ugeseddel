@@ -14,7 +14,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js';
 import { firebaseConfig } from './firebase-config.js';
 
-const VERSION = '1.3.1';
+const VERSION = '1.3.2';
 const STATUS = { ny: 'Ny', igang: 'I gang', tilgodkendelse: 'Til godkendelse', afsluttet: 'Afsluttet' };
 const SET_DEF = { timeTracking: true, mileage: false, signature: false, companyName: '' };
 const UNITS = ['stk', 'm', 'm²', 'm³', 'kg', 'l', 'sæk', 'rulle', 'pk', 'time'];
@@ -31,7 +31,7 @@ const rid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 const S = {
   user: null, profile: null, users: {}, tasks: [], tasksLoaded: false, started: false, unsubs: [],
   view: 'list', viewId: null, tab: null, search: '', log: [], detailUnsub: null, compose: [],
-  formReady: false, formFiles: [], removeFiles: [], queue: [], pendingName: '', settings: {}, settingsLoaded: false, mats: [], kunde: false,
+  formReady: false, formAsg: new Set(), formFiles: [], removeFiles: [], queue: [], pendingName: '', settings: {}, settingsLoaded: false, mats: [], kunde: false,
 };
 const cfg = () => ({ ...SET_DEF, ...S.settings });
 
@@ -306,7 +306,7 @@ function refresh() {
   else if (S.view === 'brugere') renderUsers();
   else if (S.view === 'rapport') renderReport();
   else if (S.view === 'meld' && !S.formReady) viewReportForm(S.viewId);
-  else if ((S.view === 'ret' || S.view === 'ny') && !S.formReady) viewForm(S.viewId);
+  else if (S.view === 'ret' || S.view === 'ny') { if (S.formReady) renderAssignees(); else viewForm(S.viewId); }
 }
 
 function updateMenuBadge() { $('menuDot').hidden = !(isChef() && pendingCount() > 0); }
@@ -1027,8 +1027,8 @@ function viewForm(id) {
     return;
   }
   S.formReady = true; S.formFiles = []; S.removeFiles = [];
-  const asg = new Set((t && t.assignees) || []), v = (k) => esc(t && t[k]);
-  const users = approvedUsers();
+  S.formAsg = new Set((t && t.assignees) || []);
+  const v = (k) => esc(t && t[k]);
   $('view').innerHTML = `<form id="tf" class="form" novalidate>
     <section class="card">
       <label>Titel *<input name="title" value="${v('title')}" placeholder="Fx Ny stikledning til hus"></label>
@@ -1044,8 +1044,7 @@ function viewForm(id) {
       </div>
     </section>
     <section class="card"><h2>Hvem skal udføre opgaven?</h2>
-      <div class="checks">${users.map((u) => `<label class="check"><input type="checkbox" name="asg" value="${u.id}" ${asg.has(u.id) ? 'checked' : ''}><span>${esc(u.name)}</span></label>`).join('')
-    || '<div class="empty small">Ingen godkendte brugere endnu.</div>'}</div>
+      <div class="checks" id="asgList"></div>
     </section>
     <section class="card"><h2>LER</h2>
       <div class="two">
@@ -1070,6 +1069,7 @@ function viewForm(id) {
   </form>
   <input type="file" id="fPick" multiple hidden>`;
 
+  renderAssignees();
   let pickCat = 'billede';
   $('view').querySelectorAll('[data-pick]').forEach((b) => {
     b.onclick = () => {
@@ -1085,6 +1085,21 @@ function viewForm(id) {
   };
   renderFormFiles(t);
   $('tf').onsubmit = (e) => { e.preventDefault(); saveTask(e.target, t); };
+}
+
+// S.formAsg holds the chosen people. The user list can arrive or change while the form is open, so only this part is
+// drawn again. People without a checkbox (deactivated, or not in the list yet) stay chosen.
+function renderAssignees() {
+  const el = $('asgList');
+  if (!el) return;
+  const html = approvedUsers().map((u) => `<label class="check"><input type="checkbox" name="asg" value="${u.id}"><span>${esc(u.name)}</span></label>`).join('')
+    || '<div class="empty small">Ingen godkendte brugere endnu.</div>';
+  if (el.dataset.html === html) return;
+  el.dataset.html = html; el.innerHTML = html;
+  el.querySelectorAll('input').forEach((i) => {
+    i.checked = S.formAsg.has(i.value);
+    i.onchange = () => { if (i.checked) S.formAsg.add(i.value); else S.formAsg.delete(i.value); };
+  });
 }
 
 function renderFormFiles(t) {
@@ -1105,13 +1120,10 @@ async function saveTask(form, t) {
   if (!title) { toast('Skriv en titel'); form.title.focus(); return; }
   const btn = $('tfSave'); btn.disabled = true; btn.textContent = 'Gemmer…';
   const now = Date.now(), uid = me();
-  // Assignees without a checkbox (deactivated, or the user list has not loaded) must stay on the task.
-  const shown = new Set([...form.querySelectorAll('[name=asg]')].map((x) => x.value));
-  const hidden = ((t && t.assignees) || []).filter((u) => !shown.has(u));
   const data = {
     title, description: g('description'), plannedDate: g('plannedDate'),
     address: g('address'), customer: g('customer'), contactName: g('contactName'), contactPhone: g('contactPhone'),
-    assignees: [...hidden, ...fd.getAll('asg').map(String)], ler: { number: g('lerNumber'), validUntil: g('lerValid') },
+    assignees: [...S.formAsg], ler: { number: g('lerNumber'), validUntil: g('lerValid') },
     updatedAt: now, lastBy: uid,
   };
   let tid;
