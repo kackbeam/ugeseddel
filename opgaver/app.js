@@ -6,7 +6,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager, connectFirestoreEmulator,
-  collection, doc, getDoc, setDoc, updateDoc, onSnapshot, query, orderBy, limit, getDocs,
+  collection, doc, getDoc, getDocFromServer, waitForPendingWrites, setDoc, updateDoc, onSnapshot, query, orderBy, limit, getDocs,
   writeBatch, arrayUnion, arrayRemove, increment, deleteField,
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 import {
@@ -14,7 +14,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js';
 import { firebaseConfig } from './firebase-config.js';
 
-const VERSION = '1.2';
+const VERSION = '1.3';
 const STATUS = { ny: 'Ny', igang: 'I gang', tilgodkendelse: 'Til godkendelse', afsluttet: 'Afsluttet' };
 const SET_DEF = { timeTracking: true, mileage: false, signature: false, companyName: '' };
 const UNITS = ['stk', 'm', 'm²', 'm³', 'kg', 'l', 'sæk', 'rulle', 'pk', 'time'];
@@ -94,6 +94,17 @@ function setHeader(title, back) {
   $('back').onclick = () => { location.hash = back; };
 }
 function errLog(e) { console.error(e); toast('Fejl: ' + (e.code || e.message)); }
+// What the server has, without our own unsent changes. Right after a start, waitForPendingWrites can finish too early,
+// and the document then still includes them, so that answer does not count.
+async function askServer(target) {
+  for (let i = 0; i < 5; i++) {
+    await waitForPendingWrites(db);
+    const snap = await getDocFromServer(target);
+    if (!snap.metadata.hasPendingWrites) return snap;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw Object.assign(new Error('changes are still being sent'), { code: 'unavailable' }); // tried again by processQueue
+}
 // Skrivninger ventes ikke på – uden net gemmes de lokalt og sendes senere.
 function bg(p, msg = 'Kunne ikke gemme') { return p.catch((e) => { console.error(e); toast(msg + ': ' + (e.code || e.message), 5000); }); }
 
@@ -486,7 +497,7 @@ function renderDetailTop() {
   setHeader(t.title || 'Opgave', '#/');
   const uid = me(), iActive = !!(t.active && t.active[uid]), ler = lerState(t), files = t.files || [];
   const byCat = (c) => files.filter((f) => f.category === c);
-  const qn = (c) => S.queue.filter((q) => q.taskId === t.id && !q.logId && q.category === c).length;
+  const qn = (c) => S.queue.filter((q) => q.taskId === t.id && !q.logId && !q.meta && q.category === c).length;
   const qTxt = (c) => (qn(c) ? `${qn(c)} fil(er) venter på upload` : '');
 
   const c = cfg(), rep = t.reportId ? S.log.find((e) => e.id === t.reportId) : null;
@@ -639,7 +650,8 @@ function askText(title, label, placeholder, okLabel, required) {
 }
 
 async function doAction(act, t) {
-  const uid = me(), name = myName(), now = Date.now(), track = cfg().timeTracking;
+  const uid = me(), name = myName(), track = cfg().timeTracking;
+  let now = Date.now(); // set again after each dialog, so it is the time the user confirmed
   const tref = doc(db, 'tasks', t.id);
   const logRef = () => doc(collection(db, 'tasks', t.id, 'log'));
   const ev = (type, extra = {}) => ({ type, text: '', by: uid, byName: name, at: now, ...extra });
@@ -657,22 +669,26 @@ async function doAction(act, t) {
     b.set(logRef(), ev('stop'));
   } else if (act === 'approve') {
     if (!(await ask('Godkend rapporten og afslut opgaven?', '✔ Godkend og afslut'))) return;
+    now = Date.now();
     b.update(tref, { status: 'afsluttet', finishedAt: now, finishedBy: uid, finishedByName: name, active: {}, updatedAt: now, lastBy: uid });
     b.set(logRef(), ev('godkendt'));
     toast('Opgaven er godkendt og afsluttet');
   } else if (act === 'sendback') {
     const note = await askText('Send opgaven tilbage', 'Hvad mangler? (vises for folkene)', 'Fx mangler billede af tilslutning', '↩ Send tilbage', true);
     if (note === null) return;
+    now = Date.now();
     b.update(tref, { status: 'igang', returnNote: { text: note, by: uid, byName: name, at: now }, updatedAt: now, lastBy: uid });
     b.set(logRef(), ev('retur', { text: note }));
     toast('Opgaven er sendt tilbage');
   } else if (act === 'closedirect') {
     if (!(await ask('Afslut opgaven uden rapport?', 'Afslut'))) return;
+    now = Date.now();
     b.update(tref, { status: 'afsluttet', startedAt: t.startedAt || now, finishedAt: now, finishedBy: uid, finishedByName: name, active: {}, updatedAt: now, lastBy: uid });
     stopAllActive(b);
     b.set(logRef(), ev('godkendt', { text: 'Afsluttet uden rapport' }));
   } else if (act === 'reopen') {
     if (!(await ask('Genåbn opgaven, så der kan arbejdes videre på den?', 'Genåbn'))) return;
+    now = Date.now();
     b.update(tref, { status: 'igang', finishedAt: null, finishedBy: null, finishedByName: null, updatedAt: now, lastBy: uid });
     b.set(logRef(), ev('genaabn'));
   } else if (act === 'delete') {
@@ -701,7 +717,35 @@ async function deleteTask(t) {
 
 function draftKey(id) { return 'opg_draft_' + id; }
 function loadDraft(id) { try { return JSON.parse(localStorage.getItem(draftKey(id)) || 'null'); } catch (e) { return null; } }
-function saveDraft(id, d) { try { localStorage.setItem(draftKey(id), JSON.stringify(d)); } catch (e) { } }
+function saveDraft(id, d) { try { localStorage.setItem(draftKey(id), JSON.stringify(d)); return true; } catch (e) { return false; } }
+
+// A sent report stays in the draft, marked "sent", until the server has answered:
+// { ...fields, signature, report: <log id>, sent: true, by: <uid> }
+const sending = new Set(); // reports sent from this page, whose answer comes through the promise in sendReport
+function reportAccepted(id, reportId) {
+  const d = loadDraft(id);
+  if (d && d.sent && d.report === reportId) try { localStorage.removeItem(draftKey(id)); } catch (e) { }
+}
+function reportRejected(id, reportId) {
+  const d = loadDraft(id);
+  if (d && d.sent && d.report === reportId) saveDraft(id, { ...d, sent: false });
+  toast(d ? 'Rapporten blev afvist, men teksten er gemt. Åbn "Meld færdig" for at prøve igen.' : 'Rapporten blev afvist. Åbn "Meld færdig", og skriv den igen.', 8000);
+}
+// Reports sent before the app was closed: the promise is gone, so ask the server whether they arrived.
+let checkingReports = false;
+async function checkSentReports() {
+  if (checkingReports) return;
+  checkingReports = true;
+  try {
+    const uid = me();
+    for (const key of Object.keys(localStorage).filter((k) => k.startsWith(draftKey('')))) {
+      const id = key.slice(draftKey('').length), d = loadDraft(id);
+      if (!d || !d.sent || d.by !== uid || sending.has(d.report)) continue;
+      const snap = await askServer(doc(db, 'tasks', id, 'log', d.report));
+      if (snap.exists()) reportAccepted(id, d.report); else reportRejected(id, d.report);
+    }
+  } catch (e) { console.warn('could not check sent reports', e); } finally { checkingReports = false; }
+}
 
 function viewReportForm(id) {
   const t = curTask();
@@ -713,7 +757,7 @@ function viewReportForm(id) {
     return;
   }
   const c = cfg(), draft = loadDraft(id), d = draft || {};
-  S.compose = []; S.prevFiles = []; S.prevSig = null; S.mats = (d.mats && d.mats.length) ? d.mats : [{ name: '', qty: '', unit: '' }];
+  S.compose = []; S.prevFiles = []; S.prevSig = d.signature ? { signature: d.signature, signer: d.signer || '' } : null; S.mats = (d.mats && d.mats.length) ? d.mats : [{ name: '', qty: '', unit: '' }];
   $('view').innerHTML = `<form id="rf" class="form" novalidate>
     <section class="card"><div class="rtitle">${esc(t.title)}</div>${t.address ? `<div class="sub">📍 ${esc(t.address)}</div>` : ''}</section>
     <section class="card"><h2>Udført arbejde *</h2>
@@ -735,14 +779,22 @@ function viewReportForm(id) {
     ${c.signature ? `<section class="card"><h2>Kundens underskrift</h2>
       <p class="muted small">Lad kunden skrive under med fingeren (valgfrit).</p>
       <canvas id="sig" class="sig"></canvas>
-      <div class="crow"><input name="signer" placeholder="Kundens navn" value=""><button type="button" class="btn" id="sigClear">Ryd</button></div></section>` : ''}
+      <div class="crow"><input name="signer" placeholder="Kundens navn" value="${esc(d.signer)}"><button type="button" class="btn" id="sigClear">Ryd</button></div></section>` : ''}
     <div class="formbtns">
       <a class="btn" href="#/opgave/${id}">Annullér</a>
       <button class="btn primary" type="submit" id="rfSend">📤 Send til godkendelse</button>
     </div>
   </form>`;
   const form = $('rf');
-  const store = () => saveDraft(id, { text: form.text.value, missing: form.missing.value, km: form.km ? form.km.value : '', mats: S.mats });
+  let touched = false;
+  const store = () => {
+    if ($('rfSend').disabled) return; // already sent: the draft now belongs to the report
+    touched = true;
+    saveDraft(id, {
+      text: form.text.value, missing: form.missing.value, km: form.km ? form.km.value : d.km, signer: form.signer ? form.signer.value : d.signer,
+      mats: S.mats, signature: d.signature, report: d.report,
+    });
+  };
   form.addEventListener('input', store);
   renderMats(store);
   $('addMat').onclick = () => { S.mats.push({ name: '', qty: '', unit: '' }); renderMats(store); const ins = $('mats').querySelectorAll('input[data-k="name"]'); ins[ins.length - 1].focus(); };
@@ -752,24 +804,38 @@ function viewReportForm(id) {
   $('fGal').onchange = (e) => { addCompose(e.target.files); e.target.value = ''; };
   if (c.signature) setupSignature();
   form.onsubmit = (e) => { e.preventDefault(); sendReport(t, form); };
+  const signedNote = () => {
+    if (!$('sig') || $('signed')) return;
+    const note = document.createElement('p'); note.className = 'muted small'; note.id = 'signed';
+    note.textContent = 'Kunden har allerede skrevet under. Tegn kun igen, hvis underskriften skal skiftes.';
+    $('sig').before(note);
+  };
+  if (S.prevSig) signedNote();
+  // A rejected report: its photos are still in the upload queue.
+  if (d.report) {
+    qAll().then((items) => {
+      if (form !== $('rf')) return;
+      addCompose(items.filter((x) => x.logId === d.report).map((x) => new File([x.blob], x.name, { type: x.type })));
+    }).catch(() => { });
+  }
   // Sendt tilbage: udfyld med den forrige rapport, så man kun retter det, der mangler.
   if (t.reportId) {
     getDoc(doc(db, 'tasks', t.id, 'log', t.reportId)).then((snap) => {
-      if (!snap.exists() || S.view !== 'meld' || S.viewId !== id) return;
+      if (!snap.exists() || form !== $('rf')) return;
       const r = snap.data();
       S.prevFiles = (r.files || []).filter(isImg);
-      if (r.signature) {
+      if (r.signature && !S.prevSig) {
         S.prevSig = { signature: r.signature, signer: r.signer || '' };
         if (form.signer && !form.signer.value) form.signer.value = r.signer || '';
-        const note = document.createElement('p'); note.className = 'muted small';
-        note.textContent = 'Kunden har allerede skrevet under. Tegn kun igen, hvis underskriften skal skiftes.';
-        if ($('sig')) $('sig').before(note);
+        signedNote();
       }
       renderPrev();
       if (!draft) {
-        form.text.value = r.text || ''; form.missing.value = r.missing || '';
-        if (form.km) form.km.value = r.km || '';
-        if (r.materials && r.materials.length) { S.mats = r.materials.map((m) => ({ ...m })); renderMats(store); }
+        // The answer can come late: only fill in what the user has not written in the meantime.
+        const fill = (inp, v) => { if (inp && !inp.value) inp.value = v || ''; };
+        fill(form.text, r.text); fill(form.missing, r.missing); fill(form.km, r.km);
+        if (r.materials && r.materials.length && !S.mats.some((m) => m.name || m.qty || m.unit)) { S.mats = r.materials.map((m) => ({ ...m })); renderMats(store); }
+        if (touched) store();
       }
     }).catch(() => { });
   }
@@ -822,6 +888,7 @@ async function sendReport(t, form) {
   if (!files.length && !(S.prevFiles || []).length) { toast('Tilføj mindst ét billede af det færdige arbejde'); $('cThumbs').scrollIntoView({ block: 'center' }); return; }
   const btn = $('rfSend'); btn.disabled = true; btn.textContent = 'Sender…';
   const uid = me(), name = myName(), now = Date.now();
+  const oldReport = (loadDraft(t.id) || {}).report;
   const materials = S.mats.map((m) => ({ name: m.name.trim(), qty: String(m.qty).trim(), unit: m.unit.trim() })).filter((m) => m.name);
   const tref = doc(db, 'tasks', t.id), r = doc(collection(db, 'tasks', t.id, 'log'));
   const b = writeBatch(db);
@@ -830,20 +897,32 @@ async function sendReport(t, form) {
       b.set(doc(collection(db, 'tasks', t.id, 'log')), { type: 'stop', text: '', by: uid, byName: name, who: u, whoName: uname(u), at: now - 1 });
     }
   }
+  const signature = c.signature ? (signatureData() || (S.prevSig ? S.prevSig.signature : '')) : '';
   b.set(r, {
     type: 'rapport', text, materials, missing: form.missing.value.trim(),
     km: c.mileage && form.km ? form.km.value.trim() : '',
-    signature: c.signature ? (signatureData() || (S.prevSig ? S.prevSig.signature : '')) : '',
+    signature,
     signer: c.signature && form.signer ? form.signer.value.trim() : '',
     by: uid, byName: name, at: now, files: [...(S.prevFiles || [])], pending: files.length,
   });
   b.update(tref, { status: 'tilgodkendelse', reportId: r.id, reportAt: now, reportBy: uid, reportByName: name, active: {}, startedAt: t.startedAt || now, updatedAt: now, lastBy: uid });
-  bg(b.commit(), 'Kunne ikke sende rapporten');
-  try { for (const f of files) await enqueue({ taskId: t.id, logId: r.id, file: f, category: 'efter' }); } catch (e) { errLog(e); }
+  const sent = {
+    text: form.text.value, missing: form.missing.value, km: form.km ? form.km.value : '', signer: form.signer ? form.signer.value : '',
+    mats: S.mats, report: r.id, sent: true, by: uid,
+  };
+  if (!saveDraft(t.id, { ...sent, signature })) saveDraft(t.id, sent); // the signature is the big part, if storage is full
+  sending.add(r.id);
+  toast(navigator.onLine ? 'Sender til godkendelse…' : 'Gemt. Sendes til godkendelse, når der er internet.', 4000);
+  // Not awaited: without a connection the answer first comes when there is one again.
+  b.commit().then(() => { reportAccepted(t.id, r.id); toast('Sendt til godkendelse'); }, (e) => { console.error(e); reportRejected(t.id, r.id); })
+    .finally(() => sending.delete(r.id));
+  try {
+    for (const f of files) await enqueue({ taskId: t.id, logId: r.id, file: f, category: 'efter' });
+    // Photos from an earlier, rejected report are now queued under the new one.
+    if (oldReport) for (const x of await qAll()) if (x.logId === oldReport) await qDel(x.id);
+  } catch (e) { errLog(e); }
   S.compose.forEach((x) => x.url && URL.revokeObjectURL(x.url)); S.compose = [];
-  try { localStorage.removeItem(draftKey(t.id)); } catch (e) { }
   processQueue();
-  toast('Sendt til godkendelse');
   location.hash = `#/opgave/${t.id}`;
 }
 
@@ -1024,10 +1103,13 @@ async function saveTask(form, t) {
   if (!title) { toast('Skriv en titel'); form.title.focus(); return; }
   const btn = $('tfSave'); btn.disabled = true; btn.textContent = 'Gemmer…';
   const now = Date.now(), uid = me();
+  // Assignees without a checkbox (deactivated, or the user list has not loaded) must stay on the task.
+  const shown = new Set([...form.querySelectorAll('[name=asg]')].map((x) => x.value));
+  const hidden = ((t && t.assignees) || []).filter((u) => !shown.has(u));
   const data = {
     title, description: g('description'), plannedDate: g('plannedDate'),
     address: g('address'), customer: g('customer'), contactName: g('contactName'), contactPhone: g('contactPhone'),
-    assignees: fd.getAll('asg').map(String), ler: { number: g('lerNumber'), validUntil: g('lerValid') },
+    assignees: [...hidden, ...fd.getAll('asg').map(String)], ler: { number: g('lerNumber'), validUntil: g('lerValid') },
     updatedAt: now, lastBy: uid,
   };
   let tid;
@@ -1192,32 +1274,81 @@ async function refreshQueue() {
 function updateQueueBar() {
   const n = (S.queue || []).length, el = $('queue');
   el.hidden = !n || !S.started;
-  if (n) el.textContent = navigator.onLine ? `⏳ Uploader ${n} fil${n === 1 ? '' : 'er'}…` : `⏳ ${n} fil${n === 1 ? '' : 'er'} venter på internet`;
+  const files = (k) => `${k} fil${k === 1 ? '' : 'er'}`, bad = (S.queue || []).filter((x) => onHold(x.id)).length;
+  if (n) {
+    el.textContent = !navigator.onLine ? `⏳ ${files(n)} venter på internet`
+      : [n > bad ? `⏳ Uploader ${files(n - bad)}…` : '', bad ? `⚠️ ${files(bad)} kunne ikke sendes – prøver igen senere` : ''].filter(Boolean).join(' · ');
+  }
+}
+
+// Files the server refused. They stay in the queue, and are tried again after a while or when the app is opened again.
+const HOLD_MS = 30 * 60000;
+const hold = new Map();
+function onHold(id) { return (hold.get(id) || 0) > Date.now(); }
+// Errors that hit every file (no connection, not logged in, storage full): stop and wait. Any other error is about the one file.
+const WAIT_ERR = ['storage/retry-limit-exceeded', 'storage/canceled', 'storage/unauthenticated', 'storage/quota-exceeded'];
+const NET_ERR = ['unavailable', 'cancelled', 'deadline-exceeded'];
+
+const attaching = new Set();
+// Adds an uploaded file to its task or note. The file stays in the queue until the server has confirmed it.
+async function attachFile(it, isNew) {
+  if (attaching.has(it.id)) return;
+  attaching.add(it.id);
+  const target = it.logId ? doc(db, 'tasks', it.taskId, 'log', it.logId) : doc(db, 'tasks', it.taskId);
+  try {
+    // Sent earlier, but the answer was lost or was a no: look before sending again, so "pending" is not counted down twice.
+    if (!isNew) {
+      const snap = await askServer(target);
+      if (snap.exists() && (snap.data().files || []).some((f) => f.id === it.id)) { await qDel(it.id); return; }
+    }
+    // Firestore keeps the change itself until it is sent, so without a connection this waits. The queue does not wait for it.
+    await updateDoc(target, it.logId ? { files: arrayUnion(it.meta), pending: increment(-1) } : { files: arrayUnion(it.meta), updatedAt: Date.now(), lastBy: it.by });
+    await qDel(it.id);
+  } catch (e) {
+    console.warn('attach failed', e);
+    if (NET_ERR.includes(e.code)) return;
+    if (await isDeleted(it, target).catch(() => false)) { await qDel(it.id); deleteObject(ref(storage, it.meta.path)).catch(() => { }); return; }
+    hold.set(it.id, Date.now() + HOLD_MS);
+    // A photo of a rejected report: the message about the report itself is the one to read.
+    if (!it.logId || (loadDraft(it.taskId) || {}).report !== it.logId) toast('Kunne ikke gemme fil: ' + (e.code || e.message), 5000);
+  } finally {
+    attaching.delete(it.id);
+    await refreshQueue();
+  }
+}
+// The note or task is gone. Photos for a report are different: a rejected report never existed, and its photos are used when it is sent again.
+async function isDeleted(it, target) {
+  if ((await askServer(target)).exists()) return false;
+  return it.category !== 'efter' || !(await askServer(doc(db, 'tasks', it.taskId))).exists();
 }
 
 let qBusy = false;
 async function processQueue() {
   if (!S.started) return;
+  if (navigator.onLine) checkSentReports();
   await refreshQueue();
   if (qBusy || !navigator.onLine) return;
   qBusy = true;
   try {
     for (const it of await qAll()) {
+      if (onHold(it.id) || attaching.has(it.id)) continue;
+      if (it.meta) { attachFile(it, false); continue; }
       try {
         const path = `tasks/${it.taskId}/${it.id}-${safeName(it.name)}`, r = ref(storage, path);
         await uploadBytes(r, it.blob, { contentType: it.type });
         const url = await getDownloadURL(r);
-        const meta = { id: it.id, name: it.name, type: it.type, size: it.size, url, path, category: it.category, by: it.by, byName: it.byName, at: it.at };
-        // Firestore gemmer selv ændringen, indtil den er sendt – derfor ventes der ikke.
-        if (it.logId) bg(updateDoc(doc(db, 'tasks', it.taskId, 'log', it.logId), { files: arrayUnion(meta), pending: increment(-1) }), 'Kunne ikke gemme billede');
-        else bg(updateDoc(doc(db, 'tasks', it.taskId), { files: arrayUnion(meta), updatedAt: Date.now(), lastBy: it.by }), 'Kunne ikke gemme fil');
-        await qDel(it.id);
+        it.meta = { id: it.id, name: it.name, type: it.type, size: it.size, url, path, category: it.category, by: it.by, byName: it.byName, at: it.at };
+        // Removed during the upload, because its report was sent again with a new copy.
+        if (!(await qAll()).some((x) => x.id === it.id)) { deleteObject(r).catch(() => { }); continue; }
+        await qPut(it);
+        attachFile(it, true); // not awaited, see attachFile
         await refreshQueue();
         if (S.view === 'opgave') renderDetailTop();
       } catch (e) {
         console.warn('upload fejlede', e);
         if (e.code === 'storage/unauthorized') toast('Upload afvist – har du adgang? Kontakt chefen.', 5000);
-        break; // prøv igen senere
+        if (!navigator.onLine || WAIT_ERR.includes(e.code)) break; // try again later
+        hold.set(it.id, Date.now() + HOLD_MS);
       }
     }
   } finally {
